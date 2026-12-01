@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "driver/gpio.h"
@@ -12,6 +13,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "jcl_esp_base.h"
+#include "jcl_json.h"
+#include "jcl_peers.h"
 #include "jcl_settings.h"
 #include "jcl_status.h"
 #include "jcl_no_heap.h"
@@ -30,7 +33,7 @@ static const char *TAG = "ui";
 #define UI_STACK         4096 /* bytes; ~1.9 KB measured peak */
 
 typedef enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK, EV_PAGE_NEXT, EV_PAGE_PREV, EV_TAP } ev_t;
-typedef enum { S_STATUS, S_MENU, S_GROUP, S_EDIT, S_CONFIRM } scr_t;
+typedef enum { S_STATUS, S_MENU, S_GROUP, S_EDIT, S_CONFIRM, S_PEERS } scr_t;
 
 static const jcl_ui_cfg_t *s_cfg;
 static StackType_t         s_stack[UI_STACK];
@@ -62,6 +65,24 @@ static const jcl_setting_t *s_edit;
 static int32_t              s_vals[JCL_VIEW_ROWS];
 static int8_t               s_n_vals;
 
+/*
+ * Another node (jcl_peers): the menus are this node's table (same firmware),
+ * the values are the other node's, fetched while its screens are open.
+ */
+#define REMOTE_POLL_MS 3000
+typedef enum { OP_NONE, OP_FETCH, OP_SET, OP_IDENTIFY, OP_REBOOT } op_t;
+static bool                 s_remote;
+static jcl_peer_t           s_peer;
+static int32_t              s_rv[JCL_SETTINGS_MAX];
+static uint32_t             s_rhave[(JCL_SETTINGS_MAX + 31) / 32];
+static bool                 s_rready;
+static char                 s_rerr[48];
+static uint8_t              s_want, s_op; /* op_t: to start, in flight */
+static int                  s_fetch_off;
+static int64_t              s_next_fetch;
+static const jcl_setting_t *s_set;
+static int32_t              s_set_v;
+
 static int64_t              s_last_input;
 static char                 s_toast[64];
 static int64_t              s_toast_until;
@@ -71,7 +92,16 @@ static volatile int8_t      s_change_idx = -1;
 
 static int64_t              now_ms(void) { return esp_timer_get_time() / 1000; }
 
-void                        jcl_ui_toast(const char *msg) {
+static bool                 rhave(const jcl_setting_t *s) {
+    int i = jcl_settings_index(s);
+    return s_rhave[i / 32] & (1u << (i % 32));
+}
+static bool    avail(const jcl_setting_t *s) { return s_remote ? rhave(s) : jcl_settings_available(s); }
+static int32_t cur_val(const jcl_setting_t *s) {
+    return s_remote ? s_rv[jcl_settings_index(s)] : jcl_settings_get_int(s);
+}
+
+void jcl_ui_toast(const char *msg) {
     snprintf(s_toast, sizeof(s_toast), "%s", msg);
     ui_clear(UI_F_TOAST_ALERT);
     s_toast_until = now_ms() + TOAST_MS;
@@ -161,7 +191,7 @@ static void build_groups(void) {
     s_n_groups = 0;
     for (int i = 0; i < jcl_settings_count(); i++) {
         const jcl_setting_t *s = jcl_settings_at(i);
-        if (!jcl_settings_available(s)) continue;
+        if (!avail(s)) continue;
         bool seen = false;
         for (int g = 0; g < s_n_groups; g++) seen |= strcmp(s_groups[g], s->group) == 0;
         if (!seen && s_n_groups < 16) s_groups[s_n_groups++] = s->group;
@@ -172,7 +202,7 @@ static void build_items(void) {
     s_n_items = 0;
     for (int i = 0; i < jcl_settings_count(); i++) {
         const jcl_setting_t *s = jcl_settings_at(i);
-        if (jcl_settings_available(s) && strcmp(s->group, s_groups[s_group]) == 0) s_items[s_n_items++] = s;
+        if (avail(s) && strcmp(s->group, s_groups[s_group]) == 0) s_items[s_n_items++] = s;
     }
 }
 
@@ -188,7 +218,7 @@ static void add_val(int32_t v) {
 
 static void build_vals(void) {
     const jcl_setting_t *s   = s_edit;
-    int32_t              cur = jcl_settings_get_int(s);
+    int32_t              cur = cur_val(s);
     s_n_vals                 = 0;
     if (s->type == JCL_SET_BOOL || s->type == JCL_SET_ENUM) {
         for (int32_t v = s->min; v <= s->max; v++) add_val(v);
@@ -219,9 +249,15 @@ static void build_view(void) {
     switch (s_scr) {
     case S_STATUS: build_status(); return;
     case S_MENU:
-        snprintf(s_view.title, sizeof(s_view.title), "Settings");
+        snprintf(s_view.title, sizeof(s_view.title), "%s", s_remote ? s_peer.name : "Settings");
         row("< Back", JCL_ROW_BACK);
+        if (s_remote) snprintf(s_view.corner, sizeof(s_view.corner), "other node");
+        if (s_remote && !s_rready) {
+            jcl_view_info(&s_view, s_rerr[0] ? s_rerr : "Loading...", s_rerr[0] ? JCL_LVL_BAD : JCL_LVL_OK, "%s", "");
+            break;
+        }
         for (int g = 0; g < s_n_groups; g++) row(s_groups[g], JCL_ROW_ITEM);
+        if (!s_remote) row("Other nodes", JCL_ROW_ITEM);
         row("Identify (flash 10 s)", JCL_ROW_ITEM);
         row("Restart", JCL_ROW_ITEM);
         break;
@@ -229,14 +265,28 @@ static void build_view(void) {
         snprintf(s_view.title, sizeof(s_view.title), "%s", s_groups[s_group]);
         row("< Back", JCL_ROW_BACK);
         for (int i = 0; i < s_n_items; i++) {
-            jcl_view_row_t *r = row(s_items[i]->label, locked(s_items[i]) ? JCL_ROW_LOCKED : JCL_ROW_ITEM);
-            jcl_settings_format_current(s_items[i], r->value, sizeof(r->value));
+            const jcl_setting_t *it = s_items[i];
+            jcl_view_row_t      *r  = row(it->label, locked(it) ? JCL_ROW_LOCKED : JCL_ROW_ITEM);
+            if (!s_remote) jcl_settings_format_current(it, r->value, sizeof(r->value));
+            else if (it->type != JCL_SET_STR) jcl_settings_format(it, cur_val(it), r->value, sizeof(r->value));
+        }
+        if (s_remote) snprintf(s_view.corner, sizeof(s_view.corner), "%.23s", s_peer.name);
+        break;
+    case S_PEERS: {
+        snprintf(s_view.title, sizeof(s_view.title), "Other nodes");
+        row("< Back", JCL_ROW_BACK);
+        jcl_peers_watch();
+        jcl_peer_t p;
+        for (int i = 0; s_view.n_rows < JCL_VIEW_ROWS && jcl_peers_get(i, &p); i++) row(p.name, JCL_ROW_ITEM);
+        if (s_view.n_rows == 1) {
+            jcl_view_info(&s_view, jcl_peers_settling() ? "Looking..." : "No other nodes online", JCL_LVL_OK, "%s", "");
         }
         break;
+    }
     case S_EDIT: {
         snprintf(s_view.title, sizeof(s_view.title), "%s", s_edit->label);
         row("< Cancel", JCL_ROW_BACK);
-        int32_t cur = jcl_settings_get_int(s_edit);
+        int32_t cur = cur_val(s_edit);
         for (int i = 0; i < s_n_vals; i++) {
             char v[40];
             jcl_settings_format(s_edit, s_vals[i], v, sizeof(v));
@@ -244,11 +294,13 @@ static void build_view(void) {
             if (s_vals[i] == cur) snprintf(r->value, sizeof(r->value), "current");
         }
         if (s_edit->apply & JCL_SETA_REBOOT) snprintf(s_view.corner, sizeof(s_view.corner), "restarts");
+        else if (s_remote) snprintf(s_view.corner, sizeof(s_view.corner), "%.23s", s_peer.name);
         s_view.corner_level = JCL_LVL_WARN;
         break;
     }
     case S_CONFIRM:
-        snprintf(s_view.title, sizeof(s_view.title), "Restart?");
+        snprintf(s_view.title, sizeof(s_view.title), "Restart%s%.18s?", s_remote ? " " : "",
+                 s_remote ? s_peer.name : "");
         row("< Cancel", JCL_ROW_BACK);
         row("Restart now", JCL_ROW_ITEM);
         break;
@@ -279,34 +331,205 @@ static void commit_value(int32_t v) {
     }
 }
 
+/* ---- another node --------------------------------------------------- */
+
+static void fixed_text(const jcl_setting_t *s, int32_t v, char *buf, size_t cap) {
+    int dec = s->type == JCL_SET_INT ? s->decimals : 0;
+    if (!dec) {
+        snprintf(buf, cap, "%ld", (long)v);
+        return;
+    }
+    int32_t div = 1;
+    for (int i = 0; i < dec; i++) div *= 10;
+    int32_t a = v < 0 ? -v : v;
+    snprintf(buf, cap, "%s%ld.%0*ld", v < 0 ? "-" : "", (long)(a / div), dec, (long)(a % div));
+}
+
+static void p_fetch(jw_t *w, void *ctx) {
+    jw_kint(w, "o", s_fetch_off);
+    jw_kbool(w, "v", true);
+    jw_kint(w, "max", 1000);
+}
+static void p_set(jw_t *w, void *ctx) {
+    char t[16];
+    fixed_text(s_set, s_set_v, t, sizeof(t));
+    jw_kstr(w, s_set->key, t);
+}
+static void p_identify(jw_t *w, void *ctx) { jw_kint(w, "seconds", 10); }
+
+/* {"s":[{"k":"key","v":value},...],"next":N} (settings.page, values only). Returns next. */
+static int  read_values(const char *js, size_t len) {
+    const char *end = js + len, *p = js;
+    while ((p = memmem(p, end - p, "{\"k\":\"", 6)) != NULL) {
+        p += 6;
+        const char *q = memchr(p, '"', end - p);
+        if (!q || end - q < 6 || memcmp(q, "\",\"v\":", 6)) break;
+        char key[40];
+        snprintf(key, sizeof(key), "%.*s", (int)(q - p), p);
+        const char *v = q + 6, *ve = v;
+        if (*v == '"') { /* text: not shown here */
+            for (ve = v + 1; ve < end && *ve != '"'; ve++)
+                if (*ve == '\\') ve++;
+        } else {
+            while (ve < end && *ve != '}') ve++;
+        }
+        const jcl_setting_t *s = jcl_settings_find(key);
+        char                 text[24];
+        int32_t              n = 0;
+        snprintf(text, sizeof(text), "%.*s", (int)(ve - v), v);
+        if (s && (s->type == JCL_SET_STR || jcl_settings_parse(s, text, &n))) {
+            int i   = jcl_settings_index(s);
+            s_rv[i] = n;
+            s_rhave[i / 32] |= 1u << (i % 32);
+        }
+        p = ve;
+    }
+    const char *nx = memmem(js, len, "],\"next\":", 9);
+    return nx ? atoi(nx + 9) : -1;
+}
+
+static void remote_exit(void) {
+    if (s_op) jcl_peer_end(); /* a late answer is dropped */
+    s_op = s_want = OP_NONE;
+    s_remote      = false;
+    build_groups();
+}
+
+static void remote_enter(const jcl_peer_t *p) {
+    s_peer    = *p;
+    s_remote  = true;
+    s_rready  = false;
+    s_rerr[0] = 0;
+    memset(s_rhave, 0, sizeof(s_rhave));
+    s_n_groups  = 0;
+    s_want      = OP_FETCH;
+    s_fetch_off = 0;
+}
+
+/* From the UI loop: start what's wanted, finish what's in flight. True: redraw. */
+static bool remote_tick(int64_t now) {
+    if (!s_remote) return false;
+    if (!s_op) {
+        if (!s_want && (s_scr == S_MENU || s_scr == S_GROUP) && now >= s_next_fetch) {
+            s_want      = OP_FETCH;
+            s_fetch_off = 0;
+        }
+        if (!s_want) return false;
+        static const char *const        methods[] = {"", "settings.page", "settings.text", "identify", "reboot"};
+        static const jcl_peer_params_fn params[]  = {NULL, p_fetch, p_set, p_identify, NULL};
+        const char                     *err       = jcl_peer_start(s_peer.id, methods[s_want], params[s_want], NULL, 0);
+        if (err && !strcmp(err, "Busy, try again")) return false; /* the web page has the line: next tick */
+        if (err) {
+            if (s_want == OP_FETCH) {
+                snprintf(s_rerr, sizeof(s_rerr), "%s", err);
+                s_next_fetch = now + REMOTE_POLL_MS;
+            } else {
+                jcl_ui_toast(err);
+                ui_set(UI_F_TOAST_ALERT);
+            }
+            s_want = OP_NONE;
+            return true;
+        }
+        s_op   = s_want;
+        s_want = OP_NONE;
+        return false;
+    }
+    const char      *rsp;
+    size_t           len;
+    jcl_peer_state_t st = jcl_peer_poll(&rsp, &len);
+    if (st == JCL_PEER_WAIT) return false;
+    uint8_t op = s_op;
+    char    msg[64];
+    snprintf(msg, sizeof(msg), "%.*s", (int)len, rsp);
+    int  next   = st == JCL_PEER_DONE && op == OP_FETCH ? read_values(rsp, len) : -1;
+    bool reboot = st == JCL_PEER_DONE && op == OP_SET && strstr(msg, "\"reboot\":true");
+    jcl_peer_end();
+    s_op = OP_NONE;
+    if (op == OP_FETCH) {
+        if (st == JCL_PEER_DONE && next > s_fetch_off) { /* more pages */
+            s_fetch_off = next;
+            s_want      = OP_FETCH;
+            return false;
+        }
+        s_next_fetch = now + REMOTE_POLL_MS;
+        if (st == JCL_PEER_DONE) {
+            s_rerr[0] = 0;
+            s_rready  = true;
+            build_groups();
+            if (s_scr == S_GROUP) build_items();
+        } else {
+            snprintf(s_rerr, sizeof(s_rerr), "%.47s", msg);
+            s_rready = false;
+        }
+        return true;
+    }
+    if (st != JCL_PEER_DONE) {
+        jcl_ui_toast(msg);
+        ui_set(UI_F_TOAST_ALERT);
+    } else if (op == OP_SET) {
+        snprintf(msg, sizeof(msg), reboot ? "Saved, %s restarts" : "Saved on %s", s_peer.name);
+        jcl_ui_toast(msg);
+        s_next_fetch = 0; /* show the new value */
+    } else if (op == OP_REBOOT) {
+        snprintf(msg, sizeof(msg), "%s restarts", s_peer.name);
+        jcl_ui_toast(msg);
+    }
+    return true;
+}
+
 static void activate(void) {
     switch (s_scr) {
     case S_STATUS:
         build_groups();
         go(S_MENU, 1);
         break;
-    case S_MENU:
-        if (s_sel == 0) go(S_STATUS, -1);
-        else if (s_sel <= s_n_groups) {
+    case S_MENU: {
+        int x = s_remote ? 0 : 1; /* the "Other nodes" row */
+        if (s_sel == 0 && s_remote) {
+            remote_exit();
+            go(S_PEERS, 1);
+        } else if (s_sel == 0) {
+            go(S_STATUS, -1);
+        } else if (s_remote && !s_rready) {
+            break;
+        } else if (s_sel <= s_n_groups) {
             s_group = s_sel - 1;
             build_items();
             go(S_GROUP, 1);
-        } else if (s_sel == s_n_groups + 1) jcl_ui_identify(10);
-        else go(S_CONFIRM, 0);
+        } else if (x && s_sel == s_n_groups + 1) {
+            jcl_peers_watch();
+            go(S_PEERS, 1);
+        } else if (s_sel == s_n_groups + x + 1) {
+            if (s_remote) s_want = OP_IDENTIFY;
+            else jcl_ui_identify(10);
+        } else {
+            go(S_CONFIRM, 0);
+        }
         break;
+    }
+    case S_PEERS: {
+        jcl_peer_t p;
+        if (s_sel == 0) {
+            go(S_MENU, s_n_groups + 1);
+        } else if (jcl_peers_get(s_sel - 1, &p)) {
+            remote_enter(&p);
+            go(S_MENU, 0);
+        }
+        break;
+    }
     case S_GROUP:
         if (s_sel == 0) {
             go(S_MENU, s_group + 1);
             break;
         }
         if (locked(s_items[s_sel - 1])) {
-            jcl_ui_toast("Change this from the desktop app");
+            jcl_ui_toast("Change this from the web page or the app");
             break;
         }
         s_edit = s_items[s_sel - 1];
         build_vals();
         {
-            int32_t cur = jcl_settings_get_int(s_edit);
+            int32_t cur = cur_val(s_edit);
             int     sel = 1;
             for (int i = 0; i < s_n_vals; i++)
                 if (s_vals[i] == cur) sel = i + 1;
@@ -317,28 +540,50 @@ static void activate(void) {
         int item = 1;
         for (int i = 0; i < s_n_items; i++)
             if (s_items[i] == s_edit) item = i + 1;
-        if (s_sel > 0) commit_value(s_vals[s_sel - 1]);
+        if (s_sel > 0 && s_remote) {
+            s_set                            = s_edit;
+            s_set_v                          = s_vals[s_sel - 1];
+            s_rv[jcl_settings_index(s_edit)] = s_set_v; /* shown until the next fetch says otherwise */
+            s_want                           = OP_SET;
+        } else if (s_sel > 0) {
+            commit_value(s_vals[s_sel - 1]);
+        }
         go(S_GROUP, item);
         break;
     }
-    case S_CONFIRM:
-        if (s_sel == 1) {
+    case S_CONFIRM: {
+        int restart_row = s_n_groups + (s_remote ? 2 : 3);
+        if (s_sel == 1 && s_remote) {
+            s_want = OP_REBOOT;
+            go(S_MENU, restart_row);
+        } else if (s_sel == 1) {
             jcl_ui_toast("Restarting...");
             jcl_reboot_later(800);
-        } else go(S_MENU, s_n_groups + 2);
+        } else {
+            go(S_MENU, restart_row);
+        }
         break;
+    }
     }
 }
 
 static void back(void) {
     switch (s_scr) {
-    case S_MENU:  go(S_STATUS, -1); break;
+    case S_MENU:
+        if (s_remote) {
+            s_sel = 0;
+            activate();
+        } else {
+            go(S_STATUS, -1);
+        }
+        break;
+    case S_PEERS: go(S_MENU, s_n_groups + 1); break;
     case S_GROUP: go(S_MENU, s_group + 1); break;
     case S_EDIT:
         s_sel = 0;
         activate();
         break;
-    case S_CONFIRM: go(S_MENU, s_n_groups + 2); break;
+    case S_CONFIRM: go(S_MENU, s_n_groups + (s_remote ? 2 : 3)); break;
     default:        break;
     }
 }
@@ -395,6 +640,7 @@ static void wake(void) {
 static void sleep_screen(void) {
     jcl_status_clear(JCL_ST_SCREEN_ON);
     for (int i = 0; i < s_cfg->n_displays; i++) s_cfg->displays[i]->power(false);
+    if (s_remote) remote_exit();
     go(S_STATUS, -1);
 }
 
@@ -503,14 +749,15 @@ static void ui_task(void *arg) {
         if (ui_take(UI_F_CHANGED)) {
             apply_display_settings();
             const jcl_setting_t *s = jcl_settings_at(s_change_idx);
-            if (s && s_change_src != JCL_SRC_LOCAL && screen_on()) {
-                static const char *const srcs[] = {"boot", "app (BLE)", "app (MQTT)", "here", "OSC"};
-                char                     msg[64];
-                snprintf(msg, sizeof(msg), "%s changed from %s", s->label, srcs[s_change_src]);
+            if (s && s_change_src != JCL_SRC_LOCAL && screen_on() && !s_remote) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "%s changed from %s", s->label, jcl_settings_src_name(s_change_src));
                 jcl_ui_toast(msg);
             }
-            build_groups();
-            if (s_scr == S_GROUP) build_items();
+            if (!s_remote) {
+                build_groups();
+                if (s_scr == S_GROUP) build_items();
+            }
             dirty = true;
         }
 
@@ -523,9 +770,11 @@ static void ui_task(void *arg) {
         int timeout = jcl_settings_int(s_cfg->key_timeout);
         if (screen_on() && timeout > 0 && now - s_last_input > (int64_t)timeout * 1000 && !identify) sleep_screen();
         if (s_scr != S_STATUS && now - s_last_input > IDLE_BACK_MS) {
+            if (s_remote) remote_exit();
             go(S_STATUS, -1);
             dirty = true;
         }
+        if (remote_tick(now)) dirty = true;
         if (!screen_on()) continue;
 
         if (now >= next_render) dirty = true; /* live values */

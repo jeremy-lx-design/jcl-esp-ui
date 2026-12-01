@@ -2,7 +2,7 @@
 
 On-device UI engine: status pages, settings menus, button and touch input.
 
-Display-independent views (title, status corner, rows, toast). Your app provides status pages; menus are generated from jcl-settings and edits go through its transactions. Input: one button (short = next, long = select, 10 s hold = factory reset with an on-screen countdown) and/or touch (tap, swipe). Screen timeout, identify flash, toasts for changes made elsewhere, status LED colours. Displays plug in through a small interface (see jcl-esp-displays).
+Display-independent views (title, status corner, rows, toast). Your app provides status pages; menus are generated from jcl-settings and edits go through its transactions. "Other nodes" opens the same menus for another device of the system (jcl-esp-connect peers): its values are fetched while its screens are open and changes are sent as signed RPC. Input: one button (short = next, long = select, 10 s hold = factory reset with an on-screen countdown) and/or touch (tap, swipe). Screen timeout, identify flash, toasts for changes made elsewhere, status LED colours. Displays plug in through a small interface (see jcl-esp-displays).
 
 Part of the jcl libraries (category: ESP firmware). Used by [ble-tracking](https://github.com/jeremy-lx-design/ble-tracking).
 
@@ -13,7 +13,7 @@ Part of the jcl libraries (category: ESP firmware). Used by [ble-tracking](https
 
 ## Dependencies
 
-- [jcl-settings](https://github.com/jeremy-lx-design/jcl-settings), [jcl-esp-base](https://github.com/jeremy-lx-design/jcl-esp-base)
+- [jcl-settings](https://github.com/jeremy-lx-design/jcl-settings), [jcl-esp-base](https://github.com/jeremy-lx-design/jcl-esp-base), [jcl-esp-connect](https://github.com/jeremy-lx-design/jcl-esp-connect), [jcl-json](https://github.com/jeremy-lx-design/jcl-json)
 
 jcl libraries don't include their dependencies as submodules: the project
 using them adds every jcl library it needs, once, side by side.
