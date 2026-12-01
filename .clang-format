@@ -1,0 +1,25 @@
+# jcl house style: K&R braces, 4 spaces, 120 columns, everything that can line up in columns does.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 120
+BreakBeforeBraces: Attach
+PointerAlignment: Right
+SortIncludes: Never
+SpaceAfterCStyleCast: false
+IndentCaseLabels: false
+
+AllowShortFunctionsOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Empty
+
+AlignConsecutiveAssignments:     { Enabled: true, AcrossEmptyLines: true, AcrossComments: true }
+AlignConsecutiveDeclarations:    { Enabled: true, AcrossEmptyLines: true, AcrossComments: true }
+AlignConsecutiveMacros:          { Enabled: true, AcrossEmptyLines: true, AcrossComments: true }
+AlignConsecutiveBitFields:       { Enabled: true, AcrossEmptyLines: true, AcrossComments: true }
+AlignConsecutiveShortCaseStatements: { Enabled: true, AcrossEmptyLines: true, AcrossComments: true }
+AlignTrailingComments:           { Kind: Always, OverEmptyLines: 1 }
+AlignArrayOfStructures: Left
+AlignEscapedNewlines: Left
+AlignOperands: Align
