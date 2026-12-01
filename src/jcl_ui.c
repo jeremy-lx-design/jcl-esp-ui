@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "jcl_esp_base.h"
 #include "jcl_settings.h"
+#include "jcl_status.h"
 #include "jcl_no_heap.h"
 
 static const char *TAG = "ui";
@@ -25,7 +26,7 @@ static const char *TAG = "ui";
 #define IDLE_BACK_MS     30000
 #define TOAST_MS         2500
 #define BRIGHT           16 /* LED, 0..255 */
-#define UI_STACK         6144
+#define UI_STACK         4096 /* bytes; ~1.9 KB measured peak */
 
 typedef enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK, EV_PAGE_NEXT, EV_PAGE_PREV, EV_TAP } ev_t;
 typedef enum { S_STATUS, S_MENU, S_GROUP, S_EDIT, S_CONFIRM } scr_t;
@@ -94,16 +95,15 @@ static void led(uint8_t r, uint8_t g, uint8_t b)
 static void led_update(uint32_t t, int held_ms)
 {
     if (!s_cfg->led) return;
-    bool slow = (t / 1000) % 2, fast = (t / 100) % 2;
-    jcl_ui_conn_t c = { 0 };
-    if (s_cfg->conn) s_cfg->conn(&c);
-    if (held_ms >= FACTORY_WARN_MS) led(fast ? BRIGHT * 2 : 0, 0, 0);
-    else if (esp_timer_get_time() < s_identify_until) led(fast ? BRIGHT * 4 : 0, fast ? BRIGHT * 4 : 0, fast ? BRIGHT * 4 : 0);
+    bool     slow = (t / 1000) % 2, fast = (t / 100) % 2;
+    uint32_t st   = jcl_status();
+    if (held_ms >= FACTORY_WARN_MS)          led(fast ? BRIGHT * 2 : 0, 0, 0);
+    else if (st & JCL_ST_IDENTIFY)           led(fast ? BRIGHT * 4 : 0, fast ? BRIGHT * 4 : 0, fast ? BRIGHT * 4 : 0);
     else if (!jcl_settings_int(s_cfg->key_led)) led(0, 0, 0);
-    else if (!c.adopted) led(0, 0, slow ? BRIGHT : 0);                    /* blue blink: unadopted */
-    else if (!c.wifi) led(slow ? BRIGHT : 0, slow ? BRIGHT / 2 : 0, 0);   /* amber: no wifi */
-    else if (!c.server) led(0, slow ? BRIGHT : 0, slow ? BRIGHT : 0);     /* cyan: no server */
-    else led(0, BRIGHT / 2, 0);                                           /* green: all good */
+    else if (!(st & JCL_ST_ADOPTED))         led(0, 0, slow ? BRIGHT : 0);                  /* blue blink: unadopted */
+    else if (!(st & JCL_ST_WIFI))            led(slow ? BRIGHT : 0, slow ? BRIGHT / 2 : 0, 0); /* amber: no wifi */
+    else if (!(st & JCL_ST_SERVER))          led(0, slow ? BRIGHT : 0, slow ? BRIGHT : 0);  /* cyan: no server */
+    else                                     led(0, BRIGHT / 2, 0);                         /* green: all good */
 }
 
 /* ---- views --------------------------------------------------------- */
@@ -360,6 +360,7 @@ static void wake(void)
     s_last_input = now_ms();
     if (s_awake) return;
     s_awake = true;
+    jcl_status_set(JCL_ST_SCREEN_ON);
     for (int i = 0; i < s_cfg->n_displays; i++) {
         const jcl_ui_display_t *d = s_cfg->displays[i];
         if (d->brightness) d->brightness(jcl_settings_int(s_cfg->key_brightness));
@@ -370,6 +371,7 @@ static void wake(void)
 static void sleep_screen(void)
 {
     s_awake = false;
+    jcl_status_clear(JCL_ST_SCREEN_ON);
     for (int i = 0; i < s_cfg->n_displays; i++) s_cfg->displays[i]->power(false);
     go(S_STATUS, -1);
 }
@@ -490,10 +492,11 @@ static void ui_task(void *arg)
             dirty = true;
         }
 
+        jcl_status_put(JCL_ST_IDENTIFY, esp_timer_get_time() < s_identify_until);
         led_update(t, held);
         if (!screen) continue;
 
-        bool identify = esp_timer_get_time() < s_identify_until;
+        bool identify = jcl_status_has(JCL_ST_IDENTIFY);
         if (identify && !s_awake) wake();
         int timeout = jcl_settings_int(s_cfg->key_timeout);
         if (s_awake && timeout > 0 && now - s_last_input > (int64_t)timeout * 1000 && !identify) sleep_screen();
@@ -527,6 +530,7 @@ void jcl_ui_start(const jcl_ui_cfg_t *cfg)
     s_cfg = cfg;
     s_touch = cfg->touch_read != NULL;
     s_sel = -1;
+    jcl_status_put(JCL_ST_SCREEN_ON, cfg->n_displays > 0);
     build_groups();
     jcl_settings_subscribe(on_settings, NULL);
     xTaskCreateStatic(ui_task, "ui", UI_STACK, NULL, 3, s_stack, &s_task);

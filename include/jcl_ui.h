@@ -26,16 +26,11 @@ typedef struct {
 } jcl_ui_display_t;
 
 typedef struct {
-    bool adopted, wifi, server;
-} jcl_ui_conn_t;
-
-typedef struct {
     const jcl_ui_display_t *displays[2];
     int n_displays;
     bool (*touch_read)(int *x, int *y);   /* NULL: no touch */
     int button_gpio;                      /* -1: none (active low) */
-    void (*led)(uint8_t r, uint8_t g, uint8_t b); /* NULL: no status LED */
-    void (*conn)(jcl_ui_conn_t *c);       /* connection state, for the LED colours */
+    void (*led)(uint8_t r, uint8_t g, uint8_t b); /* NULL: no status LED; colours follow jcl_status() */
     int n_pages;
     void (*page)(int page, jcl_view_t *v); /* status page: title, corner, rows */
     const char *(*name)(void);            /* shown while identifying */
