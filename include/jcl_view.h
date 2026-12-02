@@ -20,9 +20,9 @@ typedef enum { JCL_LVL_OK, JCL_LVL_WARN, JCL_LVL_BAD } jcl_level_t;
 
 typedef struct {
     char    label[28];
-    char    value[40];
-    uint8_t kind;  /* jcl_row_kind_t */
-    uint8_t level; /* value colour, jcl_level_t */
+    char    value[26]; /* 25 chars: the most a display shows (AMOLED: 300 px) */
+    uint8_t kind;      /* jcl_row_kind_t */
+    uint8_t level;     /* value colour, jcl_level_t */
 } jcl_view_row_t;
 
 typedef struct {

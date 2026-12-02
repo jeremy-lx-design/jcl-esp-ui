@@ -11,6 +11,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "esp_attr.h"
 #include "freertos/task.h"
 #include "jcl_esp_base.h"
 #include "jcl_json.h"
@@ -44,7 +45,7 @@ static StaticTask_t        s_task;
 #define UI_F_TOAST_ALERT (1u << 1) /* current toast is an error          */
 #define UI_F_CHANGED     (1u << 2) /* settings changed (any task sets it) */
 
-static volatile uint8_t     s_flags;
+static volatile uint8_t            s_flags;
 
 /* clang-format off */
 static inline bool ui_has(uint8_t f)          { return __atomic_load_n(&s_flags, __ATOMIC_RELAXED) & f; }
@@ -54,16 +55,16 @@ static inline bool ui_take(uint8_t f)         { return __atomic_fetch_and(&s_fla
 static inline bool screen_on(void)            { return jcl_status_has(JCL_ST_SCREEN_ON); }
 /* clang-format on */
 
-static jcl_view_t           s_view;
-static uint8_t              s_scr; /* scr_t */
-static int8_t               s_page, s_sel;
-static const char          *s_groups[16];
-static int8_t               s_n_groups, s_group;
-static const jcl_setting_t *s_items[JCL_SETTINGS_MAX];
-static int8_t               s_n_items;
-static const jcl_setting_t *s_edit;
-static int32_t              s_vals[JCL_VIEW_ROWS];
-static int8_t               s_n_vals;
+static EXT_RAM_BSS_ATTR jcl_view_t s_view; /* PSRAM where the board has it */
+static uint8_t                     s_scr;  /* scr_t */
+static int8_t                      s_page, s_sel;
+static const char                 *s_groups[16];
+static int8_t                      s_n_groups, s_group;
+static const jcl_setting_t        *s_items[JCL_SETTINGS_MAX];
+static int8_t                      s_n_items;
+static const jcl_setting_t        *s_edit;
+static int32_t                     s_vals[JCL_VIEW_ROWS];
+static int8_t                      s_n_vals;
 
 /*
  * Another node (jcl_peers): the menus are this node's table (same firmware),
@@ -71,28 +72,28 @@ static int8_t               s_n_vals;
  */
 #define REMOTE_POLL_MS 3000
 typedef enum { OP_NONE, OP_FETCH, OP_SET, OP_IDENTIFY, OP_REBOOT } op_t;
-static bool                 s_remote;
-static jcl_peer_t           s_peer;
-static int32_t              s_rv[JCL_SETTINGS_MAX];
-static uint32_t             s_rhave[(JCL_SETTINGS_MAX + 31) / 32];
-static bool                 s_rready;
-static char                 s_rerr[48];
-static uint8_t              s_want, s_op; /* op_t: to start, in flight */
-static int                  s_fetch_off;
-static int64_t              s_next_fetch;
-static const jcl_setting_t *s_set;
-static int32_t              s_set_v;
+static bool                     s_remote;
+static jcl_peer_t               s_peer;
+static EXT_RAM_BSS_ATTR int32_t s_rv[JCL_SETTINGS_MAX];
+static uint32_t                 s_rhave[(JCL_SETTINGS_MAX + 31) / 32];
+static bool                     s_rready;
+static char                     s_rerr[48];
+static uint8_t                  s_want, s_op; /* op_t: to start, in flight */
+static int                      s_fetch_off;
+static int64_t                  s_next_fetch;
+static const jcl_setting_t     *s_set;
+static int32_t                  s_set_v;
 
-static int64_t              s_last_input;
-static char                 s_toast[64];
-static int64_t              s_toast_until;
-static volatile int64_t     s_identify_until;
-static volatile uint8_t     s_change_src; /* jcl_set_src_t */
-static volatile int8_t      s_change_idx = -1;
+static int64_t                  s_last_input;
+static char                     s_toast[64];
+static int64_t                  s_toast_until;
+static volatile int64_t         s_identify_until;
+static volatile uint8_t         s_change_src; /* jcl_set_src_t */
+static volatile int8_t          s_change_idx = -1;
 
-static int64_t              now_ms(void) { return esp_timer_get_time() / 1000; }
+static int64_t                  now_ms(void) { return esp_timer_get_time() / 1000; }
 
-static bool                 rhave(const jcl_setting_t *s) {
+static bool                     rhave(const jcl_setting_t *s) {
     int i = jcl_settings_index(s);
     return s_rhave[i / 32] & (1u << (i % 32));
 }
@@ -315,13 +316,20 @@ static void go(scr_t scr, int sel) {
     s_sel = sel;
 }
 
+/* One setting, in the transaction shared with the other connectors. */
+static bool set_local(const jcl_setting_t *s, int32_t v, bool *reboot) {
+    jcl_settings_txn_t *t = jcl_settings_txn_take();
+    jcl_settings_begin(t);
+    jcl_settings_set_int(t, s, v);
+    bool ok = jcl_settings_commit(t, JCL_SRC_LOCAL, reboot);
+    if (!ok) jcl_ui_toast(t->error ? t->error : "Failed");
+    jcl_settings_txn_give();
+    return ok;
+}
+
 static void commit_value(int32_t v) {
-    static jcl_settings_txn_t t; /* ui task only */
-    jcl_settings_begin(&t);
-    jcl_settings_set_int(&t, s_edit, v);
     bool reboot = false;
-    if (!jcl_settings_commit(&t, JCL_SRC_LOCAL, &reboot)) {
-        jcl_ui_toast(t.error ? t.error : "Failed");
+    if (!set_local(s_edit, v, &reboot)) {
         ui_set(UI_F_TOAST_ALERT);
     } else if (reboot) {
         jcl_ui_toast("Saved, restarting...");
@@ -335,6 +343,7 @@ static void commit_value(int32_t v) {
 
 static void fixed_text(const jcl_setting_t *s, int32_t v, char *buf, size_t cap) {
     int dec = s->type == JCL_SET_INT ? s->decimals : 0;
+    if (dec > 9) dec = 9; /* int32 has no more digits; bounds the format width */
     if (!dec) {
         snprintf(buf, cap, "%ld", (long)v);
         return;
@@ -342,7 +351,9 @@ static void fixed_text(const jcl_setting_t *s, int32_t v, char *buf, size_t cap)
     int32_t div = 1;
     for (int i = 0; i < dec; i++) div *= 10;
     int32_t a = v < 0 ? -v : v;
-    snprintf(buf, cap, "%s%ld.%0*ld", v < 0 ? "-" : "", (long)(a / div), dec, (long)(a % div));
+    char    t[24]; /* fits any int32 with up to 9 decimals: "-2147483648.0" style */
+    snprintf(t, sizeof t, "%s%ld.%0*ld", v < 0 ? "-" : "", (long)(a / div), dec, (long)(a % div));
+    strlcpy(buf, t, cap);
 }
 
 static void p_fetch(jw_t *w, void *ctx) {
@@ -692,10 +703,7 @@ static void ui_task(void *arg) {
                 if (screen) {
                     ev = EV_NEXT;
                 } else {
-                    static jcl_settings_txn_t tl; /* toggle the LED */
-                    jcl_settings_begin(&tl);
-                    jcl_settings_set_int(&tl, jcl_settings_find(s_cfg->key_led), !jcl_settings_int(s_cfg->key_led));
-                    jcl_settings_commit(&tl, JCL_SRC_LOCAL, NULL);
+                    set_local(jcl_settings_find(s_cfg->key_led), !jcl_settings_int(s_cfg->key_led), NULL); /* LED */
                 }
             }
             if (held >= FACTORY_WARN_MS) dirty = true;
