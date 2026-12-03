@@ -20,6 +20,12 @@
 #include "jcl_status.h"
 #include "jcl_no_heap.h"
 
+#if defined(__has_include)
+#if __has_include("jcl_config.h") /* the project's overrides */
+#include "jcl_config.h"
+#endif
+#endif
+
 static const char *TAG = "ui";
 
 #define TICK_MS          20
@@ -30,14 +36,17 @@ static const char *TAG = "ui";
 #define SWIPE_MIN        40
 #define IDLE_BACK_MS     30000
 #define TOAST_MS         2500
-#define BRIGHT           16   /* LED, 0..255 */
-#define UI_STACK         4096 /* bytes; ~1.9 KB measured peak */
+#define BRIGHT           16 /* LED, 0..255 */
+/* bytes; ~1.9 KB measured peak */
+#ifndef JCL_UI_STACK
+#define JCL_UI_STACK 4096
+#endif
 
 typedef enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK, EV_PAGE_NEXT, EV_PAGE_PREV, EV_TAP } ev_t;
 typedef enum { S_STATUS, S_MENU, S_GROUP, S_EDIT, S_CONFIRM, S_PEERS } scr_t;
 
 static const jcl_ui_cfg_t *s_cfg;
-static StackType_t         s_stack[UI_STACK];
+static StackType_t         s_stack[JCL_UI_STACK];
 static StaticTask_t        s_task;
 
 /* s_flags. The screen state itself is JCL_ST_SCREEN_ON in the status register. */
@@ -814,5 +823,5 @@ void jcl_ui_start(const jcl_ui_cfg_t *cfg) {
     jcl_status_put(JCL_ST_SCREEN_ON, cfg->n_displays > 0);
     build_groups();
     jcl_settings_subscribe(on_settings, NULL);
-    xTaskCreateStatic(ui_task, "ui", UI_STACK, NULL, 3, s_stack, &s_task);
+    xTaskCreateStatic(ui_task, "ui", JCL_UI_STACK, NULL, 3, s_stack, &s_task);
 }

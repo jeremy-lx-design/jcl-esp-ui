@@ -27,6 +27,10 @@ git submodule add https://github.com/jeremy-lx-design/jcl-esp-ui libs/jcl-esp-ui
 ESP-IDF: add the folder to `EXTRA_COMPONENT_DIRS` in your project's CMakeLists.txt and
 `REQUIRES jcl-esp-ui` in your component.
 
+Build-time sizes (`JCL_UI_STACK`) have defaults in the headers. To change them, put
+a `jcl_config.h` on your include path; every jcl header reads it first. ESP-IDF:
+`idf_build_set_property(INCLUDE_DIRECTORIES <dir> APPEND)` before `project()`.
+
 ## License
 
 MIT, see LICENSE.
