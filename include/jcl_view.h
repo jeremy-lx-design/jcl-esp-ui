@@ -1,7 +1,7 @@
 /*
  * What a screen shows, independent of the display: a title, a status corner
  * and a list of rows. The UI engine (ui.c) builds one; each display renders
- * it its own way (536x240 AMOLED, 2-line OLED, ...).
+ * it its own way (536x240 AMOLED, 320x240 LCD, 2- or 4-line OLED, ...).
  */
 #pragma once
 
@@ -23,6 +23,7 @@ typedef struct {
     char    value[26]; /* 25 chars: the most a display shows (AMOLED: 300 px) */
     uint8_t kind;      /* jcl_row_kind_t */
     uint8_t level;     /* value colour, jcl_level_t */
+    uint8_t icon;      /* jcl_icon_t (jcl-fonts); 0 = none. Graphic displays show it instead of the label */
 } jcl_view_row_t;
 
 typedef struct {

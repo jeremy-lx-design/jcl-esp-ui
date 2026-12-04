@@ -36,6 +36,8 @@ static const char *TAG = "ui";
 #define SWIPE_MIN        40
 #define IDLE_BACK_MS     30000
 #define TOAST_MS         2500
+#define DIM_PCT          10    /* idle screens */
+#define BLACKOUT_PEEK_MS 30000 /* blackout: screens shown after an input */
 #define BRIGHT           16 /* LED, 0..255 */
 /* bytes; ~1.9 KB measured peak */
 #ifndef JCL_UI_STACK
@@ -94,6 +96,8 @@ static const jcl_setting_t     *s_set;
 static int32_t                  s_set_v;
 
 static int64_t                  s_last_input;
+static int64_t                  s_peek_until; /* blackout: screens shown until then (after an input) */
+static bool                     s_dimmed;     /* idle: screens at DIM_PCT */
 static char                     s_toast[64];
 static int64_t                  s_toast_until;
 static volatile int64_t         s_identify_until;
@@ -101,6 +105,7 @@ static volatile uint8_t         s_change_src; /* jcl_set_src_t */
 static volatile int8_t          s_change_idx = -1;
 
 static int64_t                  now_ms(void) { return esp_timer_get_time() / 1000; }
+static bool                     blackout(void) { return s_cfg->key_blackout && jcl_settings_int(s_cfg->key_blackout); }
 
 static bool                     rhave(const jcl_setting_t *s) {
     int i = jcl_settings_index(s);
@@ -141,7 +146,7 @@ static void led_update(uint32_t t, int held_ms) {
     uint32_t st = jcl_status();
     if (held_ms >= FACTORY_WARN_MS) led(fast ? BRIGHT * 2 : 0, 0, 0);
     else if (st & JCL_ST_IDENTIFY) led(fast ? BRIGHT * 4 : 0, fast ? BRIGHT * 4 : 0, fast ? BRIGHT * 4 : 0);
-    else if (!jcl_settings_int(s_cfg->key_led)) led(0, 0, 0);
+    else if (!jcl_settings_int(s_cfg->key_led) || blackout()) led(0, 0, 0);
     else if (!(st & JCL_ST_ADOPTED)) led(0, 0, slow ? BRIGHT : 0);                  /* blue blink: unadopted */
     else if (!(st & JCL_ST_WIFI)) led(slow ? BRIGHT : 0, slow ? BRIGHT / 2 : 0, 0); /* amber: no wifi */
     else if (!(st & JCL_ST_SERVER)) led(0, slow ? BRIGHT : 0, slow ? BRIGHT : 0);   /* cyan: no server */
@@ -157,6 +162,7 @@ jcl_view_row_t *jcl_view_add(jcl_view_t *v, const char *label, uint8_t kind) {
     r->value[0] = 0;
     r->kind     = kind;
     r->level    = JCL_LVL_OK;
+    r->icon     = 0;
     return r;
 }
 
@@ -178,6 +184,16 @@ jcl_view_row_t *jcl_view_info(jcl_view_t *v, const char *label, uint8_t level, c
     va_start(ap, fmt);
     vvalue(r, level, fmt, ap);
     va_end(ap);
+    return r;
+}
+
+jcl_view_row_t *jcl_view_icon(jcl_view_t *v, uint8_t icon, const char *label, uint8_t level, const char *fmt, ...) {
+    jcl_view_row_t *r = jcl_view_add(v, label, JCL_ROW_INFO);
+    va_list         ap;
+    va_start(ap, fmt);
+    vvalue(r, level, fmt, ap);
+    va_end(ap);
+    r->icon = icon;
     return r;
 }
 
@@ -646,13 +662,31 @@ static void factory_reset(void) {
     esp_restart();
 }
 
-static void wake(void) {
+static void set_brightness(int pct) {
+    for (int i = 0; i < s_cfg->n_displays; i++) {
+        if (s_cfg->displays[i]->brightness) s_cfg->displays[i]->brightness(pct);
+    }
+}
+
+static int  full_brightness(void) { return jcl_settings_int(s_cfg->key_brightness); }
+
+static int  dim_brightness(void) { return full_brightness() < DIM_PCT ? full_brightness() : DIM_PCT; }
+
+/* Screens on at full brightness. input: a button press or touch (in blackout, shows them for a while). */
+static void wake(bool input) {
     s_last_input = now_ms();
-    if (screen_on() || !s_cfg->n_displays) return;
+    if (input) s_peek_until = s_last_input + BLACKOUT_PEEK_MS;
+    if (!s_cfg->n_displays) return;
+    if (screen_on()) {
+        if (s_dimmed) set_brightness(full_brightness());
+        s_dimmed = false;
+        return;
+    }
     jcl_status_set(JCL_ST_SCREEN_ON);
+    s_dimmed = false;
     for (int i = 0; i < s_cfg->n_displays; i++) {
         const jcl_ui_display_t *d = s_cfg->displays[i];
-        if (d->brightness) d->brightness(jcl_settings_int(s_cfg->key_brightness));
+        if (d->brightness) d->brightness(full_brightness());
         d->power(true);
     }
 }
@@ -668,7 +702,7 @@ static void apply_display_settings(void) {
     for (int i = 0; i < s_cfg->n_displays; i++) {
         const jcl_ui_display_t *d = s_cfg->displays[i];
         d->flip(jcl_settings_int(s_cfg->key_flip) != 0);
-        if (screen_on() && d->brightness) d->brightness(jcl_settings_int(s_cfg->key_brightness));
+        if (screen_on() && d->brightness) d->brightness(s_dimmed ? dim_brightness() : full_brightness());
     }
 }
 
@@ -698,9 +732,9 @@ static void ui_task(void *arg) {
         /* button */
         bool    pressed = s_cfg->button_gpio >= 0 && gpio_get_level(s_cfg->button_gpio) == 0;
         if (pressed) {
-            if (held == 0) press_wakes = screen && !screen_on();
+            if (held == 0) press_wakes = screen && (!screen_on() || s_dimmed);
             held += TICK_MS;
-            if (press_wakes) wake();
+            if (press_wakes) wake(true);
             else if (held >= LONG_MS && !long_fired) {
                 long_fired = true;
                 if (screen) ev = EV_OK;
@@ -726,11 +760,11 @@ static void ui_task(void *arg) {
             bool down = s_cfg->touch_read(&x, &y);
             if (down && !touching) {
                 touching    = true;
-                touch_wakes = !screen_on();
+                touch_wakes = !screen_on() || s_dimmed;
                 tx0 = tx = x;
                 ty0 = ty = y;
                 t_down   = now;
-                wake();
+                wake(true);
             } else if (down) {
                 tx = x;
                 ty = y;
@@ -758,7 +792,7 @@ static void ui_task(void *arg) {
         }
 
         if (ev != EV_NONE) {
-            wake();
+            wake(true);
             handle(ev, ex, ey);
             dirty = true;
         }
@@ -782,10 +816,20 @@ static void ui_task(void *arg) {
         led_update(t, held);
         if (!screen) continue;
 
+        /*
+         * Screens never turn off on their own (boards in enclosures have no
+         * reachable button): idle, they dim; only blackout turns them off.
+         */
         bool identify = jcl_status_has(JCL_ST_IDENTIFY);
-        if (identify && !screen_on()) wake();
-        int timeout = jcl_settings_int(s_cfg->key_timeout);
-        if (screen_on() && timeout > 0 && now - s_last_input > (int64_t)timeout * 1000 && !identify) sleep_screen();
+        bool dark     = blackout() && !identify && now >= s_peek_until;
+        if (dark && screen_on()) sleep_screen();
+        else if (!dark && !screen_on()) wake(false);
+        int  timeout = jcl_settings_int(s_cfg->key_timeout);
+        bool dim     = timeout > 0 && now - s_last_input > (int64_t)timeout * 1000 && !identify;
+        if (screen_on() && dim != s_dimmed) {
+            s_dimmed = dim;
+            set_brightness(dim ? dim_brightness() : full_brightness());
+        }
         if (s_scr != S_STATUS && now - s_last_input > IDLE_BACK_MS) {
             if (s_remote) remote_exit();
             go(S_STATUS, -1);

@@ -35,8 +35,12 @@ typedef struct {
     void (*page)(int page, jcl_view_t *v);        /* status page: title, corner, rows */
     const char *(*name)(void);                    /* shown while identifying */
     void (*factory_reset)(void);                  /* erase stored state; the restart follows */
-    /* settings keys (jcl-settings) */
-    const char *key_led, *key_brightness, *key_timeout, *key_flip;
+    /*
+     * settings keys (jcl-settings). key_timeout: seconds of no input before the
+     * screens dim (0 = never); they never turn off on their own. key_blackout
+     * (optional, bool): screens and LED off; an input shows the screens for 30 s.
+     */
+    const char *key_led, *key_brightness, *key_timeout, *key_flip, *key_blackout;
 } jcl_ui_cfg_t;
 
 /* Start the UI task. cfg must stay valid. */
@@ -57,6 +61,10 @@ void jcl_view_value(jcl_view_row_t *r, uint8_t level, const char *fmt, ...) __at
 /* Append an info row with a value. */
 jcl_view_row_t *jcl_view_info(jcl_view_t *v, const char *label, uint8_t level, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));
+
+/* Same, with an icon (jcl_icon_t from jcl-fonts) shown instead of the label where the display can. */
+jcl_view_row_t *jcl_view_icon(jcl_view_t *v, uint8_t icon, const char *label, uint8_t level, const char *fmt, ...)
+    __attribute__((format(printf, 5, 6)));
 
 #ifdef __cplusplus
 }
